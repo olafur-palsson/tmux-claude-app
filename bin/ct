@@ -516,6 +516,7 @@ _git_ui() {
 			_git_live cupr "$branch"
 			;;
 		m) _git_live eval g-push ;; # g-push is an alias: eval expands it at run time
+		$'\e') _esc_rest && return 0 ;;
 		esac
 	done
 }
@@ -524,9 +525,10 @@ _git_ui() {
 _git_live() {
 	echo
 	"$@"
-	printf '\n \e[38;5;245m%s exited %d · Esc to go back\e[0m' "${*: -1}" $?
+	printf '\n \e[38;5;245mexited %d · Esc to go back\e[0m' $?
 	_esc
 }
+
 # Wait for a bare Esc (escape sequences such as arrows are drained and ignored).
 _esc() {
 	local k
