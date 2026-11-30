@@ -11,7 +11,11 @@ THREADS=$STATE/threads # one dir per thread: dir name session transcript status 
 VIEW=$STATE/view       # sidebar order, written by render(), read by everything else
 SESSION=ct
 WIDTH=${CT_SIDEBAR_WIDTH:-30}
+LOG=$STATE/debug.log   # `ct log` follows it; `ct debug on` adds a full bash trace
+CMD=${1:-start}
 mkdir -p "$THREADS"
+
+log() { printf '%(%H:%M:%S)T %5d %-9s %s\n' -1 $$ "$CMD" "$*" >>"$LOG"; }
 
 t() { tmux -L claude "$@"; }
 
@@ -25,18 +29,26 @@ put() { printf '%s\n' "$3" >"$THREADS/$1/$2"; }
 
 current() { t display -p '#{window_id}	#{@ct_thread}'; } # "wid<TAB>thread id"
 
-# icon STATUS: sets ICON (resets only the fg colour so highlight survives)
+# Palette (256-colour, close to Claude Code's own). Resets touch only fg/bold so a row background survives.
+R=$'\e[0m' B=$'\e[1m' NB=$'\e[22m' DF=$'\e[39m'
+ACC=$'\e[38;5;173m' FG=$'\e[38;5;252m' MUTED=$'\e[38;5;245m' FAINT=$'\e[38;5;238m' SEL=$'\e[48;2;32;32;34m'
+SIDEBAR_BG='bg=#111112' # a shade lighter than the main pane (tmux.conf)
+SPIN=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
+FZF=(--reverse --no-info --no-separator --pointer=▌ --prompt='› '
+	--color='fg+:252:bold,bg+:237,hl:173,hl+:173,pointer:173,prompt:173,header:245,gutter:-1')
+
+# icon STATUS [FRAME]: sets ICON
 icon() {
 	case $1 in
-	working) ICON=$'\e[34m◐\e[39m' ;;
-	waiting) ICON=$'\e[33m●\e[39m' ;;
-	done) ICON=$'\e[32m✓\e[39m' ;;
-	*) ICON=$'\e[90m○\e[39m' ;;
+	working) ICON=$'\e[38;5;75m'${SPIN[${2:-0} % 10]}$DF ;;
+	waiting) ICON=$'\e[38;5;214m'●$DF ;;
+	done) ICON=$'\e[38;5;114m'✓$DF ;;
+	*) ICON=$'\e[38;5;241m'·$DF ;;
 	esac
 }
 
 # Rewrite VIEW: projects by most recent interaction, threads by most recent interaction.
-# Lines: P<TAB>dir<TAB>-<TAB>project  |  T<TAB>window<TAB>status<TAB>name
+# Lines: P<TAB>dir<TAB>-<TAB>-<TAB>project  |  T<TAB>window<TAB>status<TAB>last<TAB>name
 render() {
 	{
 		flock 9
@@ -54,12 +66,12 @@ render() {
 			get dir "$id" dir
 			get last "$id" last
 			printf '%s\t%s\t%s\t%s\n' "${plast[$dir]}" "$dir" "$last" "$id"
-		done | sort -t $'\t' -k1,1nr -k2,2 -k3,3nr -k4,4r | while IFS=$'\t' read -r _ dir _ id; do
-			[[ $dir != "$prev" ]] && printf 'P\t%s\t-\t%s\n' "$dir" "${dir##*/}" && prev=$dir
+		done | sort -t $'\t' -k1,1nr -k2,2 -k3,3nr -k4,4r | while IFS=$'\t' read -r _ dir last id; do
+			[[ $dir != "$prev" ]] && printf 'P\t%s\t-\t-\t%s\n' "$dir" "${dir##*/}" && prev=$dir
 			get win "$id" window
 			get st "$id" status
 			get name "$id" name
-			printf 'T\t%s\t%s\t%s\n' "$win" "$st" "$name"
+			printf 'T\t%s\t%s\t%s\t%s\n' "$win" "$st" "$last" "$name"
 		done >"$VIEW.tmp"
 		mv "$VIEW.tmp" "$VIEW"
 	} 9>"$STATE/lock"
@@ -95,18 +107,39 @@ spawn() {
 	get transcript "$id" transcript
 	if [[ -n $transcript && -f $transcript ]]; then args=(--resume "$session"); else args=(--session-id "$session"); fi
 	read -ra extra <<<"${CT_CLAUDE_ARGS:-}"
+	log "spawn $id in $dir: ${args[*]} ${extra[*]}"
 	wid=$(t new-window -d -P -F '#{window_id}' -t "$SESSION:" -c "$dir" -e "CT_THREAD=$id" \
 		claude --settings "$CT_HOME/claude-settings.json" "${args[@]}" "${extra[@]}") || return 1
 	sb=$(t split-window -hbd -l "$WIDTH" -t "$wid" -P -F '#{pane_id}' "$CT_HOME/bin/ct" _sidebar)
-	t set -w -t "$wid" @ct_thread "$id" \; set -p -t "$sb" @ct_sidebar 1 \; select-pane -d -t "$sb"
+	t set -w -t "$wid" @ct_thread "$id" \; set -p -t "$sb" @ct_sidebar 1 \; set -p -t "$sb" window-style "$SIDEBAR_BG" \; set -p -t "$sb" window-active-style "$SIDEBAR_BG" \; select-pane -d -t "$sb"
 	get name "$id" name
 	[[ -n $name ]] && t set -w -t "$wid" @ct_name "$name"
 	put "$id" window "$wid"
 }
 
+# empty_in DIR: window of an open thread in DIR with no conversation yet -> EMPTY.
+# No transcript file = no prompt sent yet (same test spawn() uses to decide on --resume).
+empty_in() {
+	local d id dir transcript
+	EMPTY=
+	for d in "$THREADS"/*/; do
+		[[ -d $d ]] || continue
+		id=${d%/} id=${id##*/}
+		get dir "$id" dir
+		get transcript "$id" transcript
+		[[ $dir == "$1" && ! -f $transcript ]] && { get EMPTY "$id" window; return 0; }
+	done
+	return 1
+}
+
 cmd_new() {
 	local dir id session
 	dir=$(cd "${1:-.}" 2>/dev/null && pwd) || { t display "ct: no such directory: $1"; return 1; }
+	if empty_in "$dir"; then # reuse it rather than piling up blank threads
+		log "reusing empty thread $EMPTY in $dir"
+		t select-window -t "$EMPTY"
+		return 0
+	fi
 	id=$(date +%s%N)
 	session=$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid)
 	mkdir -p "$THREADS/$id"
@@ -122,11 +155,20 @@ cmd_new() {
 	ensure_home
 }
 
+# Alt+N: new thread in the current thread's project (or switch to its empty one).
+cmd_here() {
+	local id dir
+	IFS=$'\t' read -r _ id < <(current)
+	[[ -n $id ]] && get dir "$id" dir
+	[[ -n ${dir:-} ]] && cmd_new "$dir"
+}
+
 cmd_close() {
 	local id=${1:-} wid
 	[[ -n $id ]] || IFS=$'\t' read -r _ id < <(current)
 	[[ -n $id && -d $THREADS/$id ]] || return 0
 	get wid "$id" window
+	log "close $id ($wid)"
 	rm -rf "${THREADS:?}/$id"
 	render
 	ensure_home # before the kill, so the session never runs out of windows
@@ -173,11 +215,11 @@ cmd_attention() {
 # Ctrl+P popup: fuzzy-find a thread.
 cmd_switch() {
 	local k w s n project pick
-	pick=$(while IFS=$'\t' read -r k w s n; do
+	pick=$(while IFS=$'\t' read -r k w s _ n; do
 		if [[ $k == P ]]; then project=$n; continue; fi
 		icon "$s"
-		printf '%s\t%s %s \e[90m›\e[0m %s\n' "$w" "$ICON" "$project" "${n:-new thread}"
-	done <"$VIEW" | fzf --ansi --reverse --delimiter=$'\t' --with-nth=2 --tiebreak=index --prompt='thread> ' --no-info) || return 0
+		printf '%s\t%s %s%s ›%s %s\n' "$w" "$ICON" "$MUTED" "$project" "$R" "${n:-new thread}"
+	done <"$VIEW" | fzf "${FZF[@]}" --ansi --delimiter=$'\t' --with-nth=2 --tiebreak=index) || return 0
 	t select-window -t "${pick%%$'\t'*}"
 }
 
@@ -193,7 +235,7 @@ cmd_pick() {
 		find "${roots[@]}" -mindepth 1 -maxdepth 1 -type d -not -name '.*' 2>/dev/null
 		find "${roots[@]}" -maxdepth 4 -name node_modules -prune -o -name .git -printf '%h\n' -prune 2>/dev/null
 	} | awk '!seen[$0]++' | sed "s|^$HOME|~|" |
-		fzf --reverse --print-query --prompt='new thread in> ' --no-info --header='enter: pick  ·  or type any path')
+		fzf "${FZF[@]}" --print-query --header='pick a directory, or type any path')
 	query=$(sed -n 1p <<<"$out")
 	sel=$(sed -n 2p <<<"$out")
 	dir=${sel:-$query}
@@ -204,7 +246,7 @@ cmd_pick() {
 # Claude Code hook entry point (see claude-settings.json). Never fails, never prints.
 cmd_hook() {
 	local id=${CT_THREAD:-} event session transcript prompt message ntype old st name wid project
-	[[ -n $id && -d $THREADS/$id ]] || { cat >/dev/null; return 0; }
+	[[ -n $id && -d $THREADS/$id ]] || { cat >/dev/null; log "ignored: unknown thread '$id'"; return 0; }
 	IFS=$'\x1f' read -r event session transcript prompt message ntype < <(jq -r '[
 		.hook_event_name, .session_id // "", .transcript_path // "",
 		(.prompt // "" | gsub("\\s+"; " ") | .[0:80]),
@@ -230,11 +272,11 @@ cmd_hook() {
 		;;
 	PreToolUse | PostToolUse) st=working ;;
 	Notification)
-		[[ $ntype == idle_prompt || $message == *"waiting for your input"* ]] && return 0
+		[[ $ntype == idle_prompt || $message == *"waiting for your input"* ]] && { log "$id Notification ignored: $message"; return 0; }
 		st=waiting
 		;;
 	Stop) st=done ;;
-	*) return 0 ;;
+	*) log "$id $event (ignored)"; return 0 ;;
 	esac
 
 	# Only nag about threads you're not looking at; one you're looking at is already seen.
@@ -244,11 +286,13 @@ cmd_hook() {
 		else
 			get name "$id" name
 			get project "$id" dir
+			log "$id desktop notification: $st"
 			command -v notify-send >/dev/null &&
 				notify-send -a claude-tmux "${project##*/} · ${name:-new thread}" \
 					"$([[ $st == done ]] && echo Done || echo "${message:-Needs input}")"
 		fi
 	fi
+	log "$id $event: $old -> $st${message:+ ($message)}"
 	if [[ $st != "$old" ]]; then
 		put "$id" status "$st"
 		render
@@ -260,6 +304,7 @@ cmd_hook() {
 cmd_died() {
 	local pane=$1 sidebar id
 	read -r sidebar id < <(t display -p -t "$pane" '#{?@ct_sidebar,1,0} #{@ct_thread}')
+	log "pane $pane died: sidebar=$sidebar thread=${id:--}"
 	if [[ $sidebar == 1 ]]; then
 		t respawn-pane -t "$pane"
 	elif [[ -n $id ]]; then
@@ -274,6 +319,7 @@ cmd_visit() {
 	IFS=$'\t' read -r _ id < <(current)
 	[[ -n $id && -d $THREADS/$id ]] || return 0
 	get st "$id" status
+	log "thread $id is $st"
 	[[ $st == done ]] && put "$id" status idle && render
 }
 
@@ -283,57 +329,107 @@ cmd_layout() {
 	done
 }
 
-# The sidebar pane: redraws whenever VIEW changes. Display-only, takes no input.
+# The sidebar pane: redraws when VIEW changes, every frame while a thread is working
+# (spinner), and every 15s (ages). Display-only, takes no input.
 cmd_sidebar() {
-	local my rows cols prev= cur lines=()
+	local my rows cols prev= cur tick=0 lines=() HR
 	my=$(t display -p -t "$TMUX_PANE" '#{window_id}')
-	size() { read -r rows cols < <(stty size 2>/dev/null || echo 24 "$WIDTH"); }
+	size() {
+		read -r rows cols < <(stty size 2>/dev/null || echo 24 "$WIDTH")
+		printf -v HR '%*s' $((cols - 2)) ''
+		HR=${HR// /─}
+	}
 	size
 	trap 'size; prev=' WINCH
-	printf '\e[?25l'
+	printf '\e[?25l\e[2J'
 	exec 3<> <(:) # something to block on, so the loop can sleep without forking
 	while :; do
 		lines=()
 		[[ -f $VIEW ]] && mapfile -t lines <"$VIEW"
 		cur="${lines[*]}"
-		[[ $cur != "$prev" ]] && prev=$cur && draw_sidebar
-		read -rt 0.25 -u 3 || :
+		if [[ $cur != "$prev" || $cur == *$'\tworking\t'* ]] || ((tick % 100 == 0)); then
+			prev=$cur
+			draw_sidebar
+		fi
+		((tick++))
+		read -rt 0.15 -u 3 || :
 	done
+}
+
+# ago EPOCH: sets AGO to now / 5m / 3h / 2d
+ago() {
+	local d=$((NOW - ${1:-NOW}))
+	if ((d < 60)); then AGO=now
+	elif ((d < 3600)); then AGO=$((d / 60))m
+	elif ((d < 86400)); then AGO=$((d / 3600))h
+	else AGO=$((d / 86400))d; fi
 }
 
 draw_sidebar() {
-	local out=$'\e[H\e[2J\e[90m claude-tmux\e[0m\n' row=1 max=$((rows - 5)) w=$((cols - 4)) l k win s n
+	local out row=2 max=$((rows - 7)) w=$((cols - 9)) l k win s last n line
+	printf -v NOW '%(%s)T' -1
+	out=$'\e[H'" ${ACC}✻${DF} ${B}${FG}claude${R}"$'\e[K\n\e[K'
 	for l in "${lines[@]}"; do
 		((row >= max)) && break
-		IFS=$'\t' read -r k win s n <<<"$l"
+		IFS=$'\t' read -r k win s last n <<<"$l"
 		if [[ $k == P ]]; then
-			out+=$'\n\e[1m '"${n:0:cols-2}"$'\e[0m\n'
-			((row += 2))
+			((row > 2)) && out+=$'\n\e[K' && ((row++))
+			out+=$'\n'" ${B}${MUTED}${n:0:cols-2}${R}"$'\e[K'
+			((row++))
 			continue
 		fi
-		icon "$s"
+		icon "$s" "$tick"
+		ago "$last"
 		n=${n:-new thread}
-		n=${n:0:w}
+		((${#n} > w)) && n="${n:0:w-1}…"
 		if [[ $win == "$my" ]]; then
-			printf -v n '\e[7m %s %-*s\e[0m' "$ICON" "$w" "$n"
-			out+=" $n"$'\n'
+			printf -v line '%s%s▌ %s %s%s%-*s%s%4s %s' "$SEL" "$ACC" "$ICON" "$B" "$FG" "$w" "$n" "$NB$MUTED" "$AGO" "$R"
 		else
-			out+="  $ICON $n"$'\n'
+			printf -v line '  %s %s%-*s%s%4s %s' "$ICON" "$FG" "$w" "$n" "$FAINT" "$AGO" "$R"
 		fi
+		out+=$'\n'"$line"$'\e[K'
 		((row++))
 	done
-	out+=$'\e['"$((rows - 3))"$';1H\e[90m ⇧←→ cycle   ^P find\n ^N attention ^T new\n ^W close    ^R rename\n ^Q detach\e[0m'
-	printf '%s' "$out"
+	out+=$'\e[J\e['"$((rows - 4))"$';1H'" $FAINT$HR$R"
+	key() { printf -v k ' %s%-3s%s %-7s' "$FG" "$1" "$MUTED" "$2"; out+=$k; }
+	out+=$'\n'; key '⇧←→' cycle; key ^P find
+	out+=$'\n'; key ^N inbox; key ^T new
+	out+=$'\n'; key ^W close; key ^R rename
+	out+=$'\n'; key ⌥N here; key ^Q detach
+	printf '%s%s' "$out" "$R"
 }
 
 cmd_home() {
-	printf '\e[?25l\e[2J\e[H\n\n   No threads yet.\n\n   \e[1mCtrl+T\e[0m  start one\n   \e[1mCtrl+Q\e[0m  detach\n'
+	printf '\e[?25l\e[2J\e[H\n\n   %s✻%s %sNo threads yet%s\n\n   %sCtrl+T%s  %sstart one%s\n   %sCtrl+Q%s  %sdetach%s\n' \
+		"$ACC" "$DF" "$B$FG" "$R" "$FG" "$R" "$MUTED" "$R" "$FG" "$R" "$MUTED" "$R"
 	exec sleep infinity
+}
+
+# Alt+U popup: ask for a branch name, then run the `cupr` shell function (branch, commit, push, PR)
+# in the current thread's directory.
+cmd_cupr() {
+	local branch rc
+	printf '\n %s%s%s  %s%s%s\n\n' "$B$FG" "${PWD/#$HOME/\~}" "$R" "$MUTED" "$(git branch --show-current 2>/dev/null)" "$R"
+	read -rep " branch › " branch || return 0
+	[[ -n $branch ]] || return 0
+	if ! git check-ref-format --branch "$branch" >/dev/null 2>&1 || [[ $branch == *' '* ]]; then
+		read -rsn1 -p " not a valid branch name: $branch  (any key)"
+		return 0
+	fi
+	log "cupr $branch in $PWD"
+	echo
+	_ZO_DOCTOR=0 bash -ic 'cupr "$1"' _ "$branch"
+	rc=$?
+	log "cupr $branch exited $rc"
+	((rc)) && printf '\n %s✗ failed (exit %d)%s' $'\e[38;5;203m' "$rc" "$R" || printf '\n %s✓ done%s' $'\e[38;5;114m' "$R"
+	read -rsn1 -p "  · any key to close"
 }
 
 cmd_start() {
 	if ! t has-session -t "$SESSION" 2>/dev/null; then
 		local rows cols d ids=()
+		[[ $(stat -c %s "$LOG" 2>/dev/null || echo 0) -gt 1000000 ]] && mv "$LOG" "$LOG.1"
+		log "server start"
 		read -r rows cols < <(stty size 2>/dev/null || echo 40 160)
 		export CT_HOME PATH="$CT_HOME/bin:$PATH" # becomes the server's global env, used by bindings/hooks
 		t -f "$CT_HOME/tmux.conf" new-session -d -s "$SESSION" -x "$cols" -y "$rows" "$CT_HOME/bin/ct" _home
@@ -348,9 +444,33 @@ cmd_start() {
 	TMUX='' exec tmux -L claude attach -t "$SESSION"
 }
 
+# Everything except the interactive bits logs its stderr; `ct debug on` traces every line too.
+case $CMD in
+start | log | debug | -h | --help) ;;
+_sidebar | _home) exec 2>>"$LOG" ;;
+_switch | _pick | _cupr) log "popup" ;; # popups draw on stderr: leave it on the terminal
+new | here | close | rename | next | prev | attention | hook | _*)
+	exec 2>>"$LOG"
+	[[ $CMD == hook ]] || log "${*:2}"
+	if [[ -f $STATE/debug ]]; then
+		exec {trace}>>"$LOG"
+		BASH_XTRACEFD=$trace PS4='+ ${FUNCNAME[0]:-main}:$LINENO ' && set -x
+	fi
+	;;
+esac
+
 case ${1:-} in
 '') cmd_start ;;
+log) tail -n 100 -F "$LOG" ;;
+debug)
+	case ${2:-} in
+	on) touch "$STATE/debug" && echo 'tracing on' ;;
+	off) rm -f "$STATE/debug" && echo 'tracing off' ;;
+	*) echo 'usage: ct debug on|off' ;;
+	esac
+	;;
 new) cmd_new "${2:-.}" ;;
+here) cmd_here ;;
 close) cmd_close "${2:-}" ;;
 rename) cmd_rename ;;
 next) cmd_cycle 1 ;;
@@ -359,6 +479,7 @@ attention) cmd_attention ;;
 hook) cmd_hook ;;
 _switch) cmd_switch ;;
 _pick) cmd_pick ;;
+_cupr) cmd_cupr ;;
 _died) cmd_died "$2" ;;
 _visit) cmd_visit ;;
 _layout) cmd_layout ;;
@@ -367,3 +488,4 @@ _home) cmd_home ;;
 -h | --help) sed -n '2,5p' "$0" ;;
 *) cmd_start "$1" ;;
 esac
+exit 0 # tmux shows any non-zero exit from run-shell as an error over the pane

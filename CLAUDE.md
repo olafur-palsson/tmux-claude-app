@@ -25,11 +25,15 @@ A tmux setup built only for running many Claude Code sessions side by side. It s
 | Ctrl+P | Fuzzy switcher |
 | Ctrl+N | Jump to the next thread that needs attention |
 | Ctrl+T | New thread (opens the directory picker) |
+| Alt+N | New thread in the current project, no picker |
 | Ctrl+W | Close the current thread |
 | Ctrl+R | Rename the current thread |
 | Ctrl+Q | Detach (threads keep running) |
+| Alt+U | Run `cupr <branch>` in the current project, asking for the branch name |
 
 Ctrl+P, Ctrl+N and Ctrl+R deliberately override Claude Code's own keys for prompt history and history search; Up/Down still work for history.
+
+Both new-thread keys switch to the project's empty thread (no prompt sent yet) if one is already open, instead of opening another.
 
 ## Non-goals
 - Not a general-purpose tmux config. No editor integration, no Neovim, no plugin zoo.
@@ -40,3 +44,7 @@ Ctrl+P, Ctrl+N and Ctrl+R deliberately override Claude Code's own keys for promp
 - Keyboard first. Every common action has a short, memorable key.
 - Should work on a fresh machine with minimal dependencies.
 - Isolated from the user's normal tmux: separate config and server, so the two never clash.
+
+## Debugging
+- `ct log` follows the debug log (`~/.local/state/claude-tmux/debug.log`): every command, hook event, status change and error.
+- `ct debug on` / `ct debug off` adds a line-by-line trace of every call.

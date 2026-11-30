@@ -18,9 +18,11 @@ ct ~/code/x   # start or attach, and open a new thread in ~/code/x
 | Ctrl+P | Find a thread |
 | Ctrl+N | Next thread that needs attention |
 | Ctrl+T | New thread |
+| Alt+N | New thread in current project (reuses an empty one) |
 | Ctrl+W | Close thread |
 | Ctrl+R | Rename thread |
 | Ctrl+Q | Detach |
+| Alt+U | `cupr <branch>` in the current project (branch name from a prompt) |
 
 Sidebar icons: `◐` working · `●` needs input · `✓` done, not yet seen · `○` idle.
 
