@@ -14,8 +14,8 @@ A tmux setup built only for running many Claude Code sessions side by side. It s
 - **Naming**: a thread is named automatically from its first prompt and can be renamed.
 - **Persistence**: after a reboot or tmux crash, projects and threads come back and each thread resumes its previous Claude conversation.
 - **Worktrees**: threads share the project's directory for now. Picking between the shared directory and a new git worktree per thread should be easy to add later, so keep room for it.
-- **No shell**: only Claude threads live here. Shell work happens in another terminal.
-- **Closing**: closing a thread ends its Claude session and removes it. When a project's last thread closes, the project disappears too.
+- **No shell panes**: only Claude threads live in the layout. For a quick command, a shell popup opens in the current project and closes when you exit it.
+- **Closing**: threads only disappear when you close them. Closing ends the Claude session; when a project's last thread closes, the project disappears too. If Claude exits on its own, the thread stays in the sidebar, marked as exited, until you close it.
 - **Order**: projects are sorted by most recent activity, and threads within a project by most recent interaction. Interaction means sending a prompt, not just viewing a thread, so moving around doesn't reshuffle the list.
 
 ## Keys
@@ -29,9 +29,12 @@ A tmux setup built only for running many Claude Code sessions side by side. It s
 | Ctrl+W | Close the current thread |
 | Ctrl+R | Rename the current thread |
 | Ctrl+Q | Detach (threads keep running) |
-| Alt+U | Run `cupr <branch>` in the current project, asking for the branch name |
+| Ctrl+U | Run `cupr <branch>` in the current project, asking for the branch name |
+| Ctrl+Y | Shell popup in the current project (Esc closes it) |
+| Ctrl+G | Git screen in the current project: status, `s` refresh, `a` stage file, `A` stage all, `c` commit, `b` cubranch, `p` cupr, Esc closes |
+| Ctrl+F | Command palette: any action above, plus `efupdate` and `efmigrate <name>` in the current project |
 
-Ctrl+P, Ctrl+N and Ctrl+R deliberately override Claude Code's own keys for prompt history and history search; Up/Down still work for history.
+Ctrl+P, Ctrl+N and Ctrl+R deliberately override Claude Code's own keys for prompt history and history search; Up/Down still work for history. Ctrl+U, Ctrl+Y, Ctrl+F and Ctrl+G likewise override "delete to start of line", "paste deleted text", "cursor forward" and "open in external editor" in Claude's input.
 
 Both new-thread keys switch to the project's empty thread (no prompt sent yet) if one is already open, instead of opening another.
 

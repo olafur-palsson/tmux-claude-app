@@ -43,6 +43,7 @@ icon() {
 	working) ICON=$'\e[38;5;75m'${SPIN[${2:-0} % 10]}$DF ;;
 	waiting) ICON=$'\e[38;5;214m'●$DF ;;
 	done) ICON=$'\e[38;5;114m'✓$DF ;;
+	exited) ICON=$'\e[38;5;203m'×$DF ;;
 	*) ICON=$'\e[38;5;241m'·$DF ;;
 	esac
 }
@@ -223,6 +224,40 @@ cmd_switch() {
 	t select-window -t "${pick%%$'\t'*}"
 }
 
+# Ctrl+F popup: fuzzy-find an action. Stores its key in @ct_cmd; the binding replays it
+# (send-keys -K) once the popup is gone, so the action runs exactly as if its key were pressed.
+cmd_palette() {
+	local key label hint pick cmd arg
+	pick=$(for a in \
+		'C-p|Find thread|Ctrl+P' \
+		'C-n|Next thread needing attention|Ctrl+N' \
+		'C-t|New thread…|Ctrl+T' \
+		'M-n|New thread in this project|Alt+N' \
+		'S-Right|Next thread|Shift+→' \
+		'S-Left|Previous thread|Shift+←' \
+		'C-r|Rename thread|Ctrl+R' \
+		'C-w|Close thread|Ctrl+W' \
+		'C-y|Shell|Ctrl+Y' \
+		'C-u|cupr <branch>|Ctrl+U' \
+		'C-q|Detach|Ctrl+Q' \
+		'!efupdate|EF: update database|efupdate' \
+		'!efmigrate ?|EF: add migration…|efmigrate <name>' \
+		'@_git_ui|Git|Ctrl+G'; do
+		IFS='|' read -r key label hint <<<"$a"
+		printf '%s\t%s%-30s%s %s\n' "$key" "$FG" "$label" "$MUTED" "$hint"
+	done | fzf "${FZF[@]}" --ansi --delimiter=$'\t' --with-nth=2 --tiebreak=index) || return 0
+	key=${pick%%$'\t'*}
+	[[ $key == '@'* ]] && { run_ui "${key#@}"; return 0; } # a small interactive screen
+	[[ $key == '!'* ]] || { t set @ct_cmd "$key"; return 0; } # a key: the binding replays it
+	cmd=${key#!}
+	if [[ $cmd == *' ?' ]]; then # needs one argument
+		cmd=${cmd% ?}
+		arg=$(ask "$cmd") || return 0
+		cmd+=" $(printf %q "$arg")"
+	fi
+	run_shell "$cmd"
+}
+
 # Ctrl+T popup: fuzzy-find a directory and start a thread there.
 cmd_pick() {
 	local cur roots out query sel dir
@@ -307,8 +342,9 @@ cmd_died() {
 	log "pane $pane died: sidebar=$sidebar thread=${id:--}"
 	if [[ $sidebar == 1 ]]; then
 		t respawn-pane -t "$pane"
-	elif [[ -n $id ]]; then
-		cmd_close "$id"
+	elif [[ -n $id && -d $THREADS/$id ]]; then
+		put "$id" status exited # threads only go away via Ctrl+W; restarting ct resumes it
+		render
 	fi
 }
 
@@ -334,16 +370,19 @@ cmd_layout() {
 cmd_sidebar() {
 	local my rows cols prev= cur tick=0 lines=() HR
 	my=$(t display -p -t "$TMUX_PANE" '#{window_id}')
-	size() {
-		read -r rows cols < <(stty size 2>/dev/null || echo 24 "$WIDTH")
-		printf -v HR '%*s' $((cols - 2)) ''
-		HR=${HR// /─}
-	}
-	size
-	trap 'size; prev=' WINCH
+	local resized=1
+	# The trap only sets a flag: doing real work (forks, pipes) inside it can deadlock the loop for good.
+	trap 'resized=1' WINCH
 	printf '\e[?25l\e[2J'
 	exec 3<> <(:) # something to block on, so the loop can sleep without forking
 	while :; do
+		if ((resized)); then
+			resized=0
+			read -r rows cols <<<"$(stty size 2>/dev/null || echo 24 "$WIDTH")"
+			printf -v HR '%*s' $((cols - 2)) ''
+			HR=${HR// /─}
+			prev=
+		fi
 		lines=()
 		[[ -f $VIEW ]] && mapfile -t lines <"$VIEW"
 		cur="${lines[*]}"
@@ -405,24 +444,105 @@ cmd_home() {
 	exec sleep infinity
 }
 
-# Alt+U popup: ask for a branch name, then run the `cupr` shell function (branch, commit, push, PR)
+# Ctrl+U popup: ask for a branch name, then run the `cupr` shell function (branch, commit, push, PR)
 # in the current thread's directory.
 cmd_cupr() {
-	local branch rc
-	printf '\n %s%s%s  %s%s%s\n\n' "$B$FG" "${PWD/#$HOME/\~}" "$R" "$MUTED" "$(git branch --show-current 2>/dev/null)" "$R"
-	read -rep " branch › " branch || return 0
-	[[ -n $branch ]] || return 0
+	local branch
+	branch=$(ask branch) || return 0
 	if ! git check-ref-format --branch "$branch" >/dev/null 2>&1 || [[ $branch == *' '* ]]; then
 		read -rsn1 -p " not a valid branch name: $branch  (any key)"
 		return 0
 	fi
-	log "cupr $branch in $PWD"
-	echo
-	_ZO_DOCTOR=0 bash -ic 'cupr "$1"' _ "$branch"
-	rc=$?
-	log "cupr $branch exited $rc"
-	((rc)) && printf '\n %s✗ failed (exit %d)%s' $'\e[38;5;203m' "$rc" "$R" || printf '\n %s✓ done%s' $'\e[38;5;114m' "$R"
-	read -rsn1 -p "  · any key to close"
+	run_shell "cupr $(printf %q "$branch")"
+}
+
+# One-line prompt in a popup (fzf with nothing to match). Prints the answer; fails on Esc or empty.
+ask() {
+	local a
+	a=$(: | fzf "${FZF[@]}" --print-query --prompt=" $1 › " \
+		--header=" ${PWD/#$HOME/\~}  $(git branch --show-current 2>/dev/null)")
+	(($? == 130)) || [[ -z $a ]] && return 1
+	printf '%s' "$a"
+}
+
+# Run a command in an interactive bash (so the user's functions exist), show the result, wait for Esc.
+# The wait runs inside that same bash: once an interactive bash exits, our own reads on the tty fail.
+run_shell() {
+	log "run '$1' in $PWD"
+	printf '\n %s$ %s%s\n\n' "$MUTED" "$1" "$R"
+	export -f _shell_done _esc _esc_rest
+	_ZO_DOCTOR=0 bash -ic "$1"$'\n''_shell_done $?'
+	log "'$1' exited $?"
+}
+
+# Run one of the _*_ui screens below in an interactive bash (user's functions, like cupr, available).
+run_ui() {
+	log "ui $1 in $PWD"
+	export -f "$1" _esc _esc_rest
+	_ZO_DOCTOR=0 bash -ic "$1"
+}
+
+# Ctrl+G popup / palette: shows git status, then single keys act on it.
+_git_ui() {
+	local k out files branch fn msg
+	while :; do
+		clear
+		git -c color.status=always status
+		[[ -n ${out:-} ]] && printf '\n%s\n' "$out"
+		out=
+		printf '\n \e[38;5;245ms refresh · a stage file · A stage all · c commit · b cubranch · p cupr · Esc close\e[0m'
+		read -rsn1 k || return 0
+		case $k in
+		A) out=$(git add -A 2>&1) ;;
+		a)
+			read -er -p $'\n stage › ' -a files
+			((${#files[@]})) && out=$(git add -- "${files[@]//\"/}" 2>&1)
+			;;
+		c)
+			read -er -p $'\n commit message › ' msg
+			msg=${msg#\"} msg=${msg%\"}
+			[[ -n $msg ]] && out=$(git commit -m "$msg" 2>&1)
+			;;
+		p | b) # cupr / cubranch, both take a branch name
+			[[ $k == p ]] && fn=cupr || fn=cubranch
+			read -erp $'\n '"$fn branch › " branch
+			branch=${branch//\"/}
+			[[ -n $branch ]] || continue
+			if ! git check-ref-format --branch "$branch" >/dev/null 2>&1; then
+				out=" not a valid branch name: $branch"
+				continue
+			fi
+			if [[ $fn == cubranch ]]; then out=$(cubranch "$branch" 2>&1); continue; fi
+			echo
+			cupr "$branch"
+			printf '\n \e[38;5;245mcupr exited %d · Esc to go back\e[0m' $?
+			_esc
+			;;
+		$'\e') _esc_rest && return 0 ;;
+		esac
+	done
+}
+
+# Wait for a bare Esc (escape sequences such as arrows are drained and ignored).
+_esc() {
+	local k
+	while read -rsn1 k; do
+		[[ $k == $'\e' ]] && _esc_rest && return 0
+	done
+}
+# After an Esc byte: true if it was a bare Esc, otherwise drain the rest of the sequence.
+_esc_rest() {
+	read -rsn1 -t 0.02 _ || return 0
+	while read -rsn1 -t 0.02 _; do :; done
+	return 1
+}
+
+_shell_done() {
+	local rc=$1
+	((rc)) && printf '\n \e[38;5;203m✗ failed (exit %d)\e[0m' "$rc" || printf '\n \e[38;5;114m✓ done\e[0m'
+	printf '  · Esc to close'
+	_esc
+	return "$rc"
 }
 
 cmd_start() {
@@ -448,7 +568,7 @@ cmd_start() {
 case $CMD in
 start | log | debug | -h | --help) ;;
 _sidebar | _home) exec 2>>"$LOG" ;;
-_switch | _pick | _cupr) log "popup" ;; # popups draw on stderr: leave it on the terminal
+_switch | _pick | _cupr | _palette | _git) log "popup" ;; # popups draw on stderr: leave it on the terminal
 new | here | close | rename | next | prev | attention | hook | _*)
 	exec 2>>"$LOG"
 	[[ $CMD == hook ]] || log "${*:2}"
@@ -479,6 +599,8 @@ attention) cmd_attention ;;
 hook) cmd_hook ;;
 _switch) cmd_switch ;;
 _pick) cmd_pick ;;
+_palette) cmd_palette ;;
+_git) run_ui _git_ui ;;
 _cupr) cmd_cupr ;;
 _died) cmd_died "$2" ;;
 _visit) cmd_visit ;;

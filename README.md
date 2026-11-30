@@ -22,9 +22,12 @@ ct ~/code/x   # start or attach, and open a new thread in ~/code/x
 | Ctrl+W | Close thread |
 | Ctrl+R | Rename thread |
 | Ctrl+Q | Detach |
-| Alt+U | `cupr <branch>` in the current project (branch name from a prompt) |
+| Ctrl+U | `cupr <branch>` in the current project (branch name from a prompt) |
+| Ctrl+Y | Shell popup in the current project (Esc closes it) |
+| Ctrl+G | Git screen in the current project: status, `s` refresh, `a` stage file, `A` stage all, `c` commit, `b` cubranch, `p` cupr, Esc closes |
+| Ctrl+F | Command palette: any action above, plus `efupdate` and `efmigrate <name>` in the current project |
 
-Sidebar icons: `◐` working · `●` needs input · `✓` done, not yet seen · `○` idle.
+Sidebar icons: spinner working · `●` needs input · `✓` done, not yet seen · `·` idle · `×` Claude exited (Ctrl+W to close).
 
 ## Settings (env vars)
 - `CT_ROOTS`: where Ctrl+T looks for directories (default `~/projects`).
