@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "SessionStart":     [{ "hooks": [{ "type": "command", "command": "\"$CT_HOME/bin/ct\" hook" }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "\"$CT_HOME/bin/ct\" hook" }] }],
+    "PreToolUse":       [{ "hooks": [{ "type": "command", "command": "\"$CT_HOME/bin/ct\" hook" }] }],
+    "PostToolUse":      [{ "hooks": [{ "type": "command", "command": "\"$CT_HOME/bin/ct\" hook" }] }],
+    "Notification":     [{ "hooks": [{ "type": "command", "command": "\"$CT_HOME/bin/ct\" hook" }] }],
+    "Stop":             [{ "hooks": [{ "type": "command", "command": "\"$CT_HOME/bin/ct\" hook" }] }]
+  }
+}
