@@ -24,7 +24,7 @@ ct ~/code/x   # start or attach, and open a new thread in ~/code/x
 | Ctrl+Q | Detach |
 | Ctrl+U | `cupr <branch>` in the current project (branch name from a prompt) |
 | Ctrl+Y | Shell popup in the current project (Esc closes it) |
-| Ctrl+G | Git screen in the current project: status, `s` refresh, `a` stage file, `A` stage all, `c` commit, `b` cubranch, `p` cupr, Esc closes |
+| Ctrl+G | Git screen in the current project: status, `s` refresh, `a` stage file, `A` stage all, `c` commit, `b` cubranch, `p` cupr, `m` g-push, Esc closes |
 | Ctrl+F | Command palette: any action above, plus `efupdate` and `efmigrate <name>` in the current project |
 
 Sidebar icons: spinner working · `●` needs input · `✓` done, not yet seen · `·` idle · `×` Claude exited (Ctrl+W to close).

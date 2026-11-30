@@ -478,7 +478,7 @@ run_shell() {
 # Run one of the _*_ui screens below in an interactive bash (user's functions, like cupr, available).
 run_ui() {
 	log "ui $1 in $PWD"
-	export -f "$1" _esc _esc_rest
+	export -f "$1" _git_live _esc _esc_rest
 	_ZO_DOCTOR=0 bash -ic "$1"
 }
 
@@ -490,7 +490,7 @@ _git_ui() {
 		git -c color.status=always status
 		[[ -n ${out:-} ]] && printf '\n%s\n' "$out"
 		out=
-		printf '\n \e[38;5;245ms refresh · a stage file · A stage all · c commit · b cubranch · p cupr · Esc close\e[0m'
+		printf '\n \e[38;5;245ms refresh · a stage file · A stage all · c commit · b cubranch · p cupr · m push · Esc close\e[0m'
 		read -rsn1 k || return 0
 		case $k in
 		A) out=$(git add -A 2>&1) ;;
@@ -513,16 +513,20 @@ _git_ui() {
 				continue
 			fi
 			if [[ $fn == cubranch ]]; then out=$(cubranch "$branch" 2>&1); continue; fi
-			echo
-			cupr "$branch"
-			printf '\n \e[38;5;245mcupr exited %d · Esc to go back\e[0m' $?
-			_esc
+			_git_live cupr "$branch"
 			;;
-		$'\e') _esc_rest && return 0 ;;
+		m) _git_live eval g-push ;; # g-push is an alias: eval expands it at run time
 		esac
 	done
 }
 
+# Run a command with its output on screen (it may prompt), then wait for Esc before redrawing.
+_git_live() {
+	echo
+	"$@"
+	printf '\n \e[38;5;245m%s exited %d · Esc to go back\e[0m' "${*: -1}" $?
+	_esc
+}
 # Wait for a bare Esc (escape sequences such as arrows are drained and ignored).
 _esc() {
 	local k

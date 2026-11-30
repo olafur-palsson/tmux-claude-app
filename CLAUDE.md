@@ -31,7 +31,7 @@ A tmux setup built only for running many Claude Code sessions side by side. It s
 | Ctrl+Q | Detach (threads keep running) |
 | Ctrl+U | Run `cupr <branch>` in the current project, asking for the branch name |
 | Ctrl+Y | Shell popup in the current project (Esc closes it) |
-| Ctrl+G | Git screen in the current project: status, `s` refresh, `a` stage file, `A` stage all, `c` commit, `b` cubranch, `p` cupr, Esc closes |
+| Ctrl+G | Git screen in the current project: status, `s` refresh, `a` stage file, `A` stage all, `c` commit, `b` cubranch, `p` cupr, `m` g-push, Esc closes |
 | Ctrl+F | Command palette: any action above, plus `efupdate` and `efmigrate <name>` in the current project |
 
 Ctrl+P, Ctrl+N and Ctrl+R deliberately override Claude Code's own keys for prompt history and history search; Up/Down still work for history. Ctrl+U, Ctrl+Y, Ctrl+F and Ctrl+G likewise override "delete to start of line", "paste deleted text", "cursor forward" and "open in external editor" in Claude's input.
