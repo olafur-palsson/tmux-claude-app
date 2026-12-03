@@ -280,7 +280,7 @@ cmd_palette() {
 		'C-y|Shell|Ctrl+Y' \
 		'C-u|cupr <branch>|Ctrl+U' \
 		'C-q|Detach|Ctrl+Q' \
-		'M-s|Dev servers: Angular + .NET + Rider|Alt+S' \
+		'M-s|Dev servers: Angular + .NET|Alt+S' \
 		'!efupdate|EF: update database|efupdate' \
 		'!efmigrate ?|EF: add migration…|efmigrate <name>' \
 		'@_git_ui|Git|Ctrl+G' \
@@ -356,17 +356,17 @@ cmd_hook() {
 	*) log "$id $event (ignored)"; return 0 ;;
 	esac
 
-	# Only nag about threads you're not looking at; one you're looking at is already seen.
+	# The sound always plays; the desktop notification only for threads you're not looking at.
 	if [[ $st =~ ^(waiting|done)$ && $st != "$old" ]]; then
 		if [[ $(t display -p -t "$wid" '#{window_active}#{session_attached}') == 1[1-9]* ]]; then
+			chime "${st/#waiting/notify}"
 			[[ $st == done ]] && st=idle
 		else
 			get name "$id" name
 			get project "$id" dir
 			log "$id desktop notification: $st"
-			command -v notify-send >/dev/null &&
-				notify-send -a claude-tmux "${project##*/} · ${name:-new thread}" \
-					"$([[ $st == done ]] && echo Done || echo "${message:-Needs input}")"
+			if [[ $st == done ]]; then notify "${project##*/} · ${name:-new thread}" Done done
+			else notify "${project##*/} · ${name:-new thread}" "${message:-Needs input}"; fi
 		fi
 	fi
 	log "$id $event: $old -> $st${message:+ ($message)}"
@@ -586,9 +586,7 @@ cmd_dbg() {
 	[[ $2 == "$old" || ($2 == off && -z $old) ]] && return 0
 	if [[ $2 == off ]]; then rm -f "$f"; else echo "$2" >"$f"; fi
 	log "debugger $1: ${old:-off} -> $2${3:+ ($3)}"
-	if [[ $2 == paused && -z $(nd list-clients 2>/dev/null) ]] && command -v notify-send >/dev/null; then
-		notify-send -a claude-tmux "${1##*/} · debugger" "Paused${3:+ on $3}"
-	fi
+	[[ $2 == paused && -z $(nd list-clients 2>/dev/null) ]] && notify "${1##*/} · debugger" "Paused${3:+ on $3}"
 	render
 }
 
@@ -599,11 +597,11 @@ cmd_ndbgrun() {
 }
 
 # Alt+S popup: the current project's dev servers, Angular (ng) and ASP.NET (net). If neither is
-# there, starts both and opens the .sln in Rider (attach its debugger to the running app).
+# there, starts both.
 # Then shows their output, split at first, then as last left: n cycles split -> Angular -> .NET, r restarts what's
-# shown, x stops both, Esc closes. Redraws when a log or status changes.
+# shown, l opens it in Neovim, x stops both, Esc or Alt+S closes. Redraws when a log or status changes.
 cmd_dev() {
-	local id dir p sln k mode=split prev= cur rows cols tick=0 resized=1
+	local id dir p k mode=split prev= cur rows cols tick=0 resized=1
 	[[ -f $STATE/devmode ]] && read -r mode <"$STATE/devmode" # the view last picked with n
 	IFS=$'\t' read -r _ id < <(current)
 	[[ -n $id ]] && get dir "$id" dir
@@ -612,8 +610,6 @@ cmd_dev() {
 	if [[ ! -d $p ]]; then
 		dev_start "$dir" ng
 		dev_start "$dir" net
-		sln=$(compgen -G "$dir/*.sln" || compgen -G "$dir/*/*.sln") sln=${sln%%$'\n'*}
-		[[ -n $sln ]] && command -v rider >/dev/null && setsid -f rider "$sln" </dev/null >/dev/null 2>&1
 	fi
 	trap 'resized=1' WINCH
 	printf '\e[?25l\e[?7l' # no cursor; clip long lines instead of wrapping them
@@ -625,12 +621,26 @@ cmd_dev() {
 		cur+=" $SVCST $(stat -c %s "$p"/ng/log "$p"/net/log 2>/dev/null)"
 		[[ $cur != "$prev" || $cur == *building* ]] && { prev=$cur; dev_draw; }
 		((tick++))
-		read -rsn1 -t 0.2 k || continue
+		read -rsn1 -t 0.2 k || { (($? > 128)) && continue; break; } # timeout: redraw; error (no terminal): quit
 		case $k in
 		n) case $mode in split) mode=ng ;; ng) mode=net ;; *) mode=split ;; esac; echo "$mode" >"$STATE/devmode" ;;
 		r) if [[ $mode == split ]]; then dev_start "$dir" ng; dev_start "$dir" net; else dev_start "$dir" "$mode"; fi ;;
 		x) dev_kill "$p"; render; break ;;
-		$'\e') _esc_rest && break ;;
+		l) # the shown log(s) in Neovim, at the end, colours stripped (a copy: reopen for newer lines)
+			local f files=()
+			for f in $([[ $mode == split ]] && echo net ng || echo "$mode"); do
+				[[ -f $p/$f/log ]] || continue
+				sed 's/\x1b\[[0-9;]*m//g' "$p/$f/log" >"${TMPDIR:-/tmp}/ct-$f.log"
+				files+=("${TMPDIR:-/tmp}/ct-$f.log")
+			done
+			printf '\e[?7h\e[?25h'
+			# nvim may be a shell alias or function: an interactive bash resolves it. +m and the trailing :
+			# keep it from taking the terminal's foreground and never giving it back (reads here then fail)
+			((${#files[@]})) && _ZO_DOCTOR=0 bash +m -ic 'nvim + "$@"; :' _ "${files[@]}"
+			printf '\e[?25l\e[?7l'
+			;;
+		$'\e') _esc_rest && break # Esc
+			[[ $k == s ]] && break ;; # Alt+S (\e s) toggles it shut
 		esac
 		prev=
 	done
@@ -644,7 +654,7 @@ dev_draw() {
 	rule=${rule// /─}
 	[[ $mode == split ]] || kinds=("$mode")
 	h=$(((rows - 1) / ${#kinds[@]})) # rows per section, title included
-	out=$'\e[H'" ${MUTED}n split/Angular/.NET · r restart · x stop both · Esc close$R"$'\e[K'
+	out=$'\e[H'" ${MUTED}n split/Angular/.NET · l Neovim · r restart · x stop both · Esc close$R"$'\e[K'
 	for k in "${kinds[@]}"; do
 		svcst "$dir" "$k"
 		dev= devc=
@@ -684,9 +694,15 @@ dev_start() {
 dev_kill() {
 	local f pid pids=() i
 	for f in "$1"/pid "$1"/*/pid; do
-		[[ -f $f ]] && read -r pid <"$f" && kill -- -"$pid" 2>/dev/null && pids+=("$pid") && log "dev stop ${f%/pid}"
+		[[ -f $f ]] && read -r pid <"$f" || continue
+		# dotnet watch never exits on SIGTERM (it waits on the app's graceful shutdown): SIGKILL it straight away
+		if [[ $f == */net/pid ]]; then
+			kill -9 -- -"$pid" 2>/dev/null && log "dev kill -9 ${f%/pid}"
+		else
+			kill -- -"$pid" 2>/dev/null && pids+=("$pid") && log "dev stop ${f%/pid}"
+		fi
 	done
-	# ASP.NET shuts down gracefully on SIGTERM and can hang there, holding its port: 3s, then SIGKILL
+	# anything else gets 3s to exit on SIGTERM, then SIGKILL
 	for ((i = 0; i < 30 && ${#pids[@]}; i++)); do
 		pgrep -g "$(IFS=,; echo "${pids[*]}")" >/dev/null || { pids=(); break; }
 		sleep 0.1
@@ -698,8 +714,10 @@ dev_kill() {
 
 # A dev server, detached in its own process group (dev_kill kills the group): runs it, keeps the
 # output in the log and turns Angular CLI / dotnet build lines into a status for the sidebar.
+# .NET comes back by itself: when dotnet watch dies (it can crash), and when hot reload gives up on
+# the process (always the case with a debugger attached), the whole watch is restarted.
 cmd_devrun() {
-	local d=$1 line st old=building cmd
+	local d=$1 line st old=building cmd first=1 t0 restart
 	echo $$ >"$d/pid"
 	cd "$3" || return 1
 	if [[ $2 == ng ]]; then
@@ -709,10 +727,15 @@ cmd_devrun() {
 		# Hot reload on save; edits it can't hot reload restart the app (--non-interactive: no prompt).
 		# The browser is ours to open (below), once, not on every restart.
 		cmd=(env DOTNET_SYSTEM_CONSOLE_ALLOW_ANSI_COLOR_REDIRECTION=1 DOTNET_WATCH_RESTART_ON_RUDE_EDIT=1
-			DOTNET_WATCH_SUPPRESS_LAUNCH_BROWSER=1 dotnet watch --non-interactive)
+			DOTNET_WATCH_SUPPRESS_LAUNCH_BROWSER=1 dotnet watch --non-interactive
+			--property:RunAnalyzers=false --property:WarningLevel=0 --property:NuGetAudit=false) # no warnings: thousands of them slow it right down
+	fi
+	exec 4>>"$d/log"
+	while :; do
+		restart= t0=$SECONDS
 		# Apps may log nothing (ClearProviders), so "running" = a process of ours listens on a port.
-		# Then open it in Firefox: the first of the app's ASPNETCORE_URLS (from launchSettings), else that port.
-		{
+		# Then open it in Firefox, the first time: the first of the app's ASPNETCORE_URLS (from launchSettings), else that port.
+		[[ $2 == net ]] && {
 			local l pid url w
 			# ours = our process group, minus dotnet watch itself (it listens too, for browser refresh)
 			until w=$(pgrep -f 'dotnet-watch\.dll'); l=$(ss -ltnpH 2>/dev/null | grep -m1 -E "pid=($(pgrep -g $$ | grep -vxF "${w:--}" | paste -sd'|')),"); do
@@ -720,38 +743,74 @@ cmd_devrun() {
 				sleep 1
 			done
 			echo ok >"$d/status"
+			render
+			((first)) || exit
 			pid=${l##*pid=} pid=${pid%%,*}
 			url=$(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null | sed -n 's/^ASPNETCORE_URLS=//p')
 			url=${url%%;*}
 			[[ -n $url ]] || { read -r _ _ _ l _ <<<"$l"; url=http://localhost:${l##*:}; }
 			url=${url/\/\/@(\*|+|0.0.0.0|\[::\]):/\/\/localhost:} # wildcard hosts
 			log "dev net $3: listening, opening $url"
-			render
 			setsid -f firefox "$url" </dev/null >/dev/null 2>&1
 		} &
-	fi
-	exec 4>>"$d/log"
-	while IFS= read -r line; do
-		printf '%s\n' "$line" >&4
-		line=${line//$'\e['*([0-9;])m/} # drop colours before matching
-		case $line in
-		*'generation failed'* | *'[ERROR]'* | *'Failed to compile'* | *'The build failed'* | *': error '[A-Z][A-Z]* | \
-			*'dotnet watch'*'Waiting for a file to change'*) st=error ;;
-		*'generation complete'* | *'Compiled successfully'* | *'Compiled with warnings'* | *'Now listening on'* | \
-			*'dotnet watch'*'Hot reload'*'succeeded'* | *'dotnet watch'*'Started'*) st=ok ;;
-		*'Changes detected'* | *'Generating browser application bundles'* | *'dotnet watch'*'File changed'* | \
-			*'dotnet watch'*'Building'* | *'dotnet watch'*'Restart'*) st=building ;;
-		*) continue ;;
-		esac
-		[[ $st == "$old" ]] && continue
-		old=$st
-		echo "$st" >"$d/status"
-		log "dev $2 $3: $st"
+		while IFS= read -r line; do
+			printf '%s\n' "$line" >&4
+			line=${line//$'\e['*([0-9;])m/} # drop colours before matching
+			case $line in
+			*"Further changes won't be applied to this process"*)
+				[[ -n $restart ]] && continue
+				restart=1 st=building
+				log "dev net $3: hot reload gave up, restarting"
+				_devrun_stop
+				;;
+			*'generation failed'* | *'[ERROR]'* | *'Failed to compile'* | *'The build failed'* | *': error '[A-Z][A-Z]* | \
+				*'dotnet watch'*'Waiting for a file to change'*) st=error ;;
+			*'generation complete'* | *'Compiled successfully'* | *'Compiled with warnings'* | *'Now listening on'* | \
+				*'dotnet watch'*'Hot reload'*'succeeded'* | *'dotnet watch'*'Started'*) st=ok ;;
+			*'Changes detected'* | *'Generating browser application bundles'* | *'dotnet watch'*'File changed'* | \
+				*'dotnet watch'*'Building'* | *'dotnet watch'*'Restart'*) st=building ;;
+			*) continue ;;
+			esac
+			[[ $st == "$old" ]] && continue
+			old=$st
+			echo "$st" >"$d/status"
+			log "dev $2 $3: $st"
+			render
+		done < <("${cmd[@]}" 2>&1)
+		_devrun_stop # an app left behind by a crashed watch still holds the port
+		[[ $2 == net ]] || break
+		# a watch that dies soon after starting won't do better next time
+		[[ -n $restart ]] || ((SECONDS - t0 >= 15)) || break
+		[[ -n $restart ]] || log "dev net $3: dotnet watch died, restarting"
+		printf '\n— restarting dotnet watch —\n\n' >&4
+		echo building >"$d/status"
+		old=building first=
 		render
-	done < <("${cmd[@]}" 2>&1)
+	done
 	echo exited >"$d/status"
 	log "dev $2 $3 exited"
 	render
+}
+
+# Kill everything in this dev server's process group but the server's own shell.
+_devrun_stop() {
+	local p
+	for p in $(pgrep -g $$); do [[ $p == "$$" ]] || kill -9 "$p" 2>/dev/null; done
+}
+
+# notify TITLE BODY [done]: desktop notification, with its chime
+notify() {
+	command -v notify-send >/dev/null && notify-send -a claude-tmux "$1" "$2"
+	chime "${3:-notify}"
+}
+
+# chime done|notify: ~/.config/claude-tmux/done.oga when a thread is done, notify.oga otherwise, if there
+# is one (sounds to try, with ./try, in ~/.config/claude-tmux/sounds)
+chime() {
+	local bell=${XDG_CONFIG_HOME:-$HOME/.config}/claude-tmux/$1.oga
+	[[ -f $bell ]] || bell=/usr/share/sounds/freedesktop/stereo/message-new-instant.oga
+	[[ -f $bell ]] && command -v paplay >/dev/null && setsid -f paplay "$bell" </dev/null >/dev/null 2>&1
+	return 0
 }
 
 # One-line prompt in a popup (fzf with nothing to match). Prints the answer; fails on Esc or empty.
@@ -852,8 +911,9 @@ _esc() {
 	done
 }
 # After an Esc byte: true if it was a bare Esc, otherwise drain the rest of the sequence.
+# After an \e: true for a lone Esc. Else swallows the rest of the key sequence, its first char left in k.
 _esc_rest() {
-	read -rsn1 -t 0.02 _ || return 0
+	read -rsn1 -t 0.02 k || return 0
 	while read -rsn1 -t 0.02 _; do :; done
 	return 1
 }
