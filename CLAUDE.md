@@ -10,6 +10,7 @@ A tmux setup built only for running many Claude Code sessions side by side. It s
 
 ## Behavior
 - **Status**: every thread shows whether it's working, waiting for input, or done. Status comes from Claude Code itself, not from guessing at the screen.
+- **Git state**: each project line shows 🌳 on main/master or 🔧 on any other branch, then 💩 for unstaged/untracked changes or 📦 for staged-only. Refreshed on Claude status changes, thread switches, and after the shell/git/cupr popups close.
 - **Alerts**: the sidebar icon changes, and a desktop notification fires when a thread you're not looking at needs input or finishes.
 - **Naming**: a thread is named automatically from its first prompt and can be renamed.
 - **Persistence**: after a reboot or tmux crash, projects and threads come back and each thread resumes its previous Claude conversation.
@@ -31,7 +32,8 @@ A tmux setup built only for running many Claude Code sessions side by side. It s
 | Ctrl+Q | Detach (threads keep running) |
 | Ctrl+U | Run `cupr <branch>` in the current project, asking for the branch name |
 | Ctrl+Y | Shell popup in the current project (Esc closes it) |
-| Ctrl+G | Git screen in the current project: status, `s` refresh, `a` stage file, `A` stage all, `c` commit, `b` cubranch, `p` cupr, `m` g-push, Esc closes |
+| Ctrl+G | Git screen in the current project: status, `s` refresh, `a` stage file, `A` stage all, `c` commit, `o` checkout branch, `M` switch to main, `b` cubranch, `p` cupr, `m` g-push, `g` open on GitHub, Esc closes |
+| Alt+S | Dev servers for the current project: if none are running, start Angular + ASP.NET (`dotnet run`) and open Rider (attach its debugger to debug). Then show their output split; `n` cycles split → Angular → .NET, `r` restarts what's shown, `x` stops both, Esc closes. Only one project's servers run at a time |
 | Ctrl+F | Command palette: any action above, plus `efupdate` and `efmigrate <name>` in the current project |
 
 Ctrl+P, Ctrl+N and Ctrl+R deliberately override Claude Code's own keys for prompt history and history search; Up/Down still work for history. Ctrl+U, Ctrl+Y, Ctrl+F and Ctrl+G likewise override "delete to start of line", "paste deleted text", "cursor forward" and "open in external editor" in Claude's input.

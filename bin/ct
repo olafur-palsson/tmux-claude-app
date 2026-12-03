@@ -4,10 +4,12 @@
 #   ct [dir]          start/attach (and open a new thread in dir, if given)
 #   everything else   internal, called from tmux bindings, tmux hooks and Claude hooks
 set -uo pipefail
+shopt -s extglob
 
 CT_HOME=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 STATE=${XDG_STATE_HOME:-$HOME/.local/state}/claude-tmux
 THREADS=$STATE/threads # one dir per thread: dir name session transcript status last window
+DEV=$STATE/dev         # dev servers: DEV/<project path, / as %>/<ng|net>/ pid status log
 VIEW=$STATE/view       # sidebar order, written by render(), read by everything else
 SESSION=ct
 WIDTH=${CT_SIDEBAR_WIDTH:-30}
@@ -48,8 +50,35 @@ icon() {
 	esac
 }
 
+# svcst DIR KIND: state of the project's ng or net dev server -> SVCST (building / ok / error / exited, - for none)
+svcst() {
+	local d=$DEV/${1//\//%}/$2 pid=
+	SVCST=-
+	[[ -f $d/status ]] || return 0
+	read -r SVCST <"$d/status"
+	[[ -f $d/pid ]] && read -r pid <"$d/pid"
+	kill -0 "${pid:-0}" 2>/dev/null || SVCST=exited # also catches a server killed without a trace (reboot)
+}
+
+# gitst DIR: GITST = M (on main/master) or B (any other branch, detached), then U (unstaged or
+# untracked changes) or S (staged changes only). Empty outside a git repo.
+gitst() {
+	local l b= u= s=
+	GITST=
+	while IFS= read -r l; do
+		case $l in
+		'# branch.head '*) b=${l#'# branch.head '} ;;
+		[12u]' '*) [[ ${l:2:1} != . ]] && s=1; [[ ${l:3:1} != . ]] && u=1 ;;
+		'? '*) u=1 ;;
+		esac
+	done < <(git -C "$1" status --porcelain=v2 --branch 2>/dev/null)
+	[[ -n $b ]] || return 0
+	[[ $b == @(main|master) ]] && GITST=M || GITST=B
+	if [[ -n $u ]]; then GITST+=U; elif [[ -n $s ]]; then GITST+=S; fi
+}
+
 # Rewrite VIEW: projects by most recent interaction, threads by most recent interaction.
-# Lines: P<TAB>dir<TAB>-<TAB>-<TAB>project  |  T<TAB>window<TAB>status<TAB>last<TAB>name
+# Lines: P<TAB>dir<TAB>ng state<TAB>net state<TAB>project<TAB>git (gitst)  |  T<TAB>window<TAB>status<TAB>last<TAB>name
 render() {
 	{
 		flock 9
@@ -68,7 +97,14 @@ render() {
 			get last "$id" last
 			printf '%s\t%s\t%s\t%s\n' "${plast[$dir]}" "$dir" "$last" "$id"
 		done | sort -t $'\t' -k1,1nr -k2,2 -k3,3nr -k4,4r | while IFS=$'\t' read -r _ dir last id; do
-			[[ $dir != "$prev" ]] && printf 'P\t%s\t-\t-\t%s\n' "$dir" "${dir##*/}" && prev=$dir
+			if [[ $dir != "$prev" ]]; then
+				svcst "$dir" ng
+				name=$SVCST
+				svcst "$dir" net
+				gitst "$dir"
+				printf 'P\t%s\t%s\t%s\t%s\t%s\n' "$dir" "$name" "$SVCST" "${dir##*/}" "$GITST"
+				prev=$dir
+			fi
 			get win "$id" window
 			get st "$id" status
 			get name "$id" name
@@ -165,12 +201,14 @@ cmd_here() {
 }
 
 cmd_close() {
-	local id=${1:-} wid
+	local id=${1:-} wid dir
 	[[ -n $id ]] || IFS=$'\t' read -r _ id < <(current)
 	[[ -n $id && -d $THREADS/$id ]] || return 0
 	get wid "$id" window
+	get dir "$id" dir
 	log "close $id ($wid)"
 	rm -rf "${THREADS:?}/$id"
+	grep -qxF "$dir" "$THREADS"/*/dir 2>/dev/null || dev_kill "$DEV/${dir//\//%}" # project gone: so is its dev server
 	render
 	ensure_home # before the kill, so the session never runs out of windows
 	t kill-window -t "$wid" 2>/dev/null
@@ -240,6 +278,7 @@ cmd_palette() {
 		'C-y|Shell|Ctrl+Y' \
 		'C-u|cupr <branch>|Ctrl+U' \
 		'C-q|Detach|Ctrl+Q' \
+		'M-s|Dev servers: Angular + .NET + Rider|Alt+S' \
 		'!efupdate|EF: update database|efupdate' \
 		'!efmigrate ?|EF: add migration…|efmigrate <name>' \
 		'@_git_ui|Git|Ctrl+G'; do
@@ -356,7 +395,8 @@ cmd_visit() {
 	[[ -n $id && -d $THREADS/$id ]] || return 0
 	get st "$id" status
 	log "thread $id is $st"
-	[[ $st == done ]] && put "$id" status idle && render
+	[[ $st == done ]] && put "$id" status idle
+	render # also refreshes each project's git state
 }
 
 cmd_layout() {
@@ -386,7 +426,7 @@ cmd_sidebar() {
 		lines=()
 		[[ -f $VIEW ]] && mapfile -t lines <"$VIEW"
 		cur="${lines[*]}"
-		if [[ $cur != "$prev" || $cur == *$'\tworking\t'* ]] || ((tick % 100 == 0)); then
+		if [[ $cur != "$prev" || $cur == *$'\t'@(working|building)$'\t'* ]] || ((tick % 100 == 0)); then
 			prev=$cur
 			draw_sidebar
 		fi
@@ -404,26 +444,68 @@ ago() {
 	else AGO=$((d / 86400))d; fi
 }
 
+# wrap TEXT WIDTH MAX: sets WRAP to TEXT word-wrapped into at most MAX lines, the last one ellipsized
+wrap() {
+	local s=$1 c
+	WRAP=()
+	while [[ -n $s ]]; do
+		if ((${#WRAP[@]} == $3 - 1 || ${#s} <= $2)); then
+			((${#s} > $2)) && s="${s:0:$2-1}…"
+			WRAP+=("$s")
+			return
+		fi
+		c=${s:0:$2+1} c=${c% *}                       # break at the last space that fits
+		[[ -z $c || ${#c} -gt $2 ]] && c=${s:0:$2} # no space: hard break
+		WRAP+=("$c")
+		s=${s:${#c}} s=${s# }
+	done
+}
+
+# badge LABEL STATE: appends a dev server badge to dev (plain, for width) and devc (coloured)
+badge() {
+	local c i
+	case $2 in
+	building) c=75 i=${SPIN[tick % 10]} ;;
+	ok) c=114 i=✓ ;;
+	error) c=203 i=✗ ;;
+	exited) c=203 i=off ;;
+	*) return 0 ;;
+	esac
+	dev+=" $1 $i" devc+=" "$'\e[38;5;'"${c}m$1 $i"
+}
+
 draw_sidebar() {
-	local out row=2 max=$((rows - 7)) w=$((cols - 9)) l k win s last n line
+	local out row=2 max=$((rows - 7)) w=$((cols - 9)) l k win s last n g gw line dev devc
+	local -A GI=([M]=🌳 [B]=🔧 [U]=💩 [S]=📦)
 	printf -v NOW '%(%s)T' -1
 	out=$'\e[H'" ${ACC}✻${DF} ${B}${FG}claude${R}"$'\e[K\n\e[K'
 	for l in "${lines[@]}"; do
 		((row >= max)) && break
-		IFS=$'\t' read -r k win s last n <<<"$l"
+		IFS=$'\t' read -r k win s last n g <<<"$l"
 		if [[ $k == P ]]; then
 			((row > 2)) && out+=$'\n\e[K' && ((row++))
-			out+=$'\n'" ${B}${MUTED}${n:0:cols-2}${R}"$'\e[K'
+			dev= devc= # dev server badges, right-aligned (s: Angular, last: .NET)
+			badge ng "$s"
+			badge net "$last"
+			gw=$((${#g} ? ${#g} * 2 + 1 : 0)) # git icons are 2 cells wide each, plus a space
+			printf -v line ' %s%s%-*s%s%s' "${g:+${GI[${g:0:1}]}${GI[${g:1:1}]:-} }" "$B$MUTED" $((cols - 2 - gw - ${#dev})) "${n:0:cols-3-gw-${#dev}}" "$NB" "$devc"
+			out+=$'\n'"$line$R"$'\e[K'
 			((row++))
 			continue
 		fi
 		icon "$s" "$tick"
 		ago "$last"
 		n=${n:-new thread}
-		((${#n} > w)) && n="${n:0:w-1}…"
-		if [[ $win == "$my" ]]; then
-			printf -v line '%s%s▌ %s %s%s%-*s%s%4s %s' "$SEL" "$ACC" "$ICON" "$B" "$FG" "$w" "$n" "$NB$MUTED" "$AGO" "$R"
+		if [[ $win == "$my" ]]; then # current thread: name (the first prompt) wrapped over up to 3 lines
+			wrap "$n" "$w" 3
+			printf -v line '%s%s▌ %s %s%s%-*s%s%4s %s' "$SEL" "$ACC" "$ICON" "$B" "$FG" "$w" "${WRAP[0]}" "$NB$MUTED" "$AGO" "$R"
+			for n in "${WRAP[@]:1}"; do
+				printf -v n '\n%s%s▌   %s%-*s%s' "$SEL" "$ACC" "$B$FG" $((w + 5)) "$n" "$R"
+				line+=$'\e[K'$n
+				((row++))
+			done
 		else
+			((${#n} > w)) && n="${n:0:w-1}…"
 			printf -v line '  %s %s%-*s%s%4s %s' "$ICON" "$FG" "$w" "$n" "$FAINT" "$AGO" "$R"
 		fi
 		out+=$'\n'"$line"$'\e[K'
@@ -456,6 +538,147 @@ cmd_cupr() {
 	run_shell "cupr $(printf %q "$branch")"
 }
 
+# Alt+S popup: the current project's dev servers, Angular (ng) and ASP.NET (net). If neither is
+# there, starts both and opens the .sln in Rider (attach its debugger to the running app).
+# Then shows their output, split by default: n cycles split -> Angular -> .NET, r restarts what's
+# shown, x stops both, Esc closes. Redraws when a log or status changes.
+cmd_dev() {
+	local id dir p sln k mode=split prev= cur rows cols tick=0 resized=1
+	IFS=$'\t' read -r _ id < <(current)
+	[[ -n $id ]] && get dir "$id" dir
+	[[ -n ${dir:-} ]] || return 0
+	p=$DEV/${dir//\//%}
+	if [[ ! -d $p ]]; then
+		dev_start "$dir" ng
+		dev_start "$dir" net
+		sln=$(compgen -G "$dir/*.sln" || compgen -G "$dir/*/*.sln") sln=${sln%%$'\n'*}
+		[[ -n $sln ]] && command -v rider >/dev/null && setsid -f rider "$sln" </dev/null >/dev/null 2>&1
+	fi
+	trap 'resized=1' WINCH
+	printf '\e[?25l\e[?7l' # no cursor; clip long lines instead of wrapping them
+	while :; do
+		((resized)) && { resized=0 prev=; read -r rows cols < <(stty size); }
+		svcst "$dir" ng
+		cur="$mode $SVCST"
+		svcst "$dir" net
+		cur+=" $SVCST $(stat -c %s "$p"/ng/log "$p"/net/log 2>/dev/null)"
+		[[ $cur != "$prev" || $cur == *building* ]] && { prev=$cur; dev_draw; }
+		((tick++))
+		read -rsn1 -t 0.2 k || continue
+		case $k in
+		n) case $mode in split) mode=ng ;; ng) mode=net ;; *) mode=split ;; esac ;;
+		r) if [[ $mode == split ]]; then dev_start "$dir" ng; dev_start "$dir" net; else dev_start "$dir" "$mode"; fi ;;
+		x) dev_kill "$p"; render; break ;;
+		$'\e') _esc_rest && break ;;
+		esac
+		prev=
+	done
+	printf '\e[?7h\e[?25h'
+}
+
+# One screen of cmd_dev: a header, then a titled section per server shown, each its log's tail.
+dev_draw() {
+	local kinds=(ng net) k i h out dev devc lines rule
+	printf -v rule '%*s' "$cols" ''
+	rule=${rule// /─}
+	[[ $mode == split ]] || kinds=("$mode")
+	h=$(((rows - 1) / ${#kinds[@]})) # rows per section, title included
+	out=$'\e[H'" ${MUTED}n split/Angular/.NET · r restart · x stop both · Esc close$R"$'\e[K'
+	for k in "${kinds[@]}"; do
+		svcst "$dir" "$k"
+		dev= devc=
+		badge "$([[ $k == ng ]] && echo Angular || echo .NET)" "$SVCST"
+		[[ $SVCST == - ]] && devc=" $([[ $k == ng ]] && echo Angular || echo .NET) ${MUTED}not running"
+		out+=$'\n'"$B$devc$R $FAINT$rule$R"$'\e[K'
+		lines=()
+		[[ -f $p/$k/log ]] && mapfile -t lines < <(tail -n $((h - 1)) "$p/$k/log")
+		for ((i = 0; i < h - 1; i++)); do out+=$'\n'"${lines[i]:-}$R"$'\e[K'; done
+	done
+	printf '%s\e[J' "$out"
+}
+
+# dev_start DIR KIND: (re)start the project's Angular (ng: `bun run start` where angular.json is)
+# or ASP.NET (net: `dotnet run` where the web .csproj is). Stops every other project's servers first.
+dev_start() {
+	local dir=$1 kind=$2 p=$DEV/${1//\//%} o target
+	local prune=(\( -name node_modules -o -name '.?*' -o -name bin -o -name obj \) -prune -o)
+	if [[ $kind == ng ]]; then
+		target=$(find "$dir" -maxdepth 3 "${prune[@]}" -name angular.json -printf '%h\n' -quit 2>/dev/null)
+	else
+		target=$(find "$dir" -maxdepth 3 "${prune[@]}" -name '*.csproj' -exec grep -l Microsoft.NET.Sdk.Web {} + 2>/dev/null | head -1)
+		target=${target%/*}
+	fi
+	[[ -n $target ]] || { read -rsn1 -p " no $([[ $kind == ng ]] && echo angular.json || echo web .csproj) in ${dir/#$HOME/\~}  (any key)"; return 1; }
+	for o in "$DEV"/*/; do [[ ${o%/} != "$p" ]] && dev_kill "${o%/}"; done # one project at a time
+	dev_kill "$p/$kind"
+	mkdir -p "$p/$kind"
+	: >"$p/$kind/log"
+	echo building >"$p/$kind/status"
+	log "dev $kind start in $target"
+	setsid -f "$CT_HOME/bin/ct" _devrun "$p/$kind" "$kind" "$target" </dev/null >/dev/null 2>&1
+	render
+}
+
+# dev_kill PATH: stop the server(s) under PATH (a project's dev dir, or one server's) and forget them
+dev_kill() {
+	local f pid
+	for f in "$1"/pid "$1"/*/pid; do
+		[[ -f $f ]] && read -r pid <"$f" && kill -- -"$pid" 2>/dev/null && log "dev stop ${f%/pid}"
+	done
+	rm -rf "$1"
+}
+
+# A dev server, detached in its own process group (dev_kill kills the group): runs it, keeps the
+# output in the log and turns Angular CLI / dotnet build lines into a status for the sidebar.
+cmd_devrun() {
+	local d=$1 line st old=building cmd
+	echo $$ >"$d/pid"
+	cd "$3" || return 1
+	if [[ $2 == ng ]]; then
+		rm -rf .angular
+		cmd=(env FORCE_COLOR=1 bun run start)
+	else
+		cmd=(env DOTNET_SYSTEM_CONSOLE_ALLOW_ANSI_COLOR_REDIRECTION=1 dotnet run)
+		# Apps may log nothing (ClearProviders), so "running" = a process of ours listens on a port.
+		# Then open it in Firefox: the first of the app's ASPNETCORE_URLS (from launchSettings), else that port.
+		{
+			local l pid url
+			until l=$(ss -ltnpH 2>/dev/null | grep -m1 -E "pid=($(pgrep -d'|' -g $$)),"); do
+				kill -0 $$ 2>/dev/null || exit
+				sleep 1
+			done
+			echo ok >"$d/status"
+			pid=${l##*pid=} pid=${pid%%,*}
+			url=$(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null | sed -n 's/^ASPNETCORE_URLS=//p')
+			url=${url%%;*}
+			[[ -n $url ]] || { read -r _ _ _ l _ <<<"$l"; url=http://localhost:${l##*:}; }
+			url=${url/\/\/@(\*|+|0.0.0.0|\[::\]):/\/\/localhost:} # wildcard hosts
+			log "dev net $3: listening, opening $url"
+			render
+			setsid -f firefox "$url" </dev/null >/dev/null 2>&1
+		} &
+	fi
+	exec 4>>"$d/log"
+	while IFS= read -r line; do
+		printf '%s\n' "$line" >&4
+		line=${line//$'\e['*([0-9;])m/} # drop colours before matching
+		case $line in
+		*'generation failed'* | *'[ERROR]'* | *'Failed to compile'* | *'The build failed'* | *': error '[A-Z][A-Z]*) st=error ;;
+		*'generation complete'* | *'Compiled successfully'* | *'Compiled with warnings'* | *'Now listening on'*) st=ok ;;
+		*'Changes detected'* | *'Generating browser application bundles'*) st=building ;;
+		*) continue ;;
+		esac
+		[[ $st == "$old" ]] && continue
+		old=$st
+		echo "$st" >"$d/status"
+		log "dev $2 $3: $st"
+		render
+	done < <("${cmd[@]}" 2>&1)
+	echo exited >"$d/status"
+	log "dev $2 $3 exited"
+	render
+}
+
 # One-line prompt in a popup (fzf with nothing to match). Prints the answer; fails on Esc or empty.
 ask() {
 	local a
@@ -473,6 +696,7 @@ run_shell() {
 	export -f _shell_done _esc _esc_rest
 	_ZO_DOCTOR=0 bash -ic "$1"$'\n''_shell_done $?'
 	log "'$1' exited $?"
+	render # it may have changed git state
 }
 
 # Run one of the _*_ui screens below in an interactive bash (user's functions, like cupr, available).
@@ -480,17 +704,18 @@ run_ui() {
 	log "ui $1 in $PWD"
 	export -f "$1" _git_live _esc _esc_rest
 	_ZO_DOCTOR=0 bash -ic "$1"
+	render
 }
 
 # Ctrl+G popup / palette: shows git status, then single keys act on it.
 _git_ui() {
-	local k out files branch fn msg
+	local k out files branch fn msg url
 	while :; do
 		clear
 		git -c color.status=always status
 		[[ -n ${out:-} ]] && printf '\n%s\n' "$out"
 		out=
-		printf '\n \e[38;5;245ms refresh · a stage file · A stage all · c commit · b cubranch · p cupr · m push · Esc close\e[0m'
+		printf '\n \e[38;5;245ms refresh · a stage file · A stage all · c commit · o checkout · M main · b cubranch · p cupr · m push · g github · Esc close\e[0m'
 		read -rsn1 k || return 0
 		case $k in
 		A) out=$(git add -A 2>&1) ;;
@@ -515,7 +740,22 @@ _git_ui() {
 			if [[ $fn == cubranch ]]; then out=$(cubranch "$branch" 2>&1); continue; fi
 			_git_live cupr "$branch"
 			;;
+		o) # pick a local or remote branch, most recent first; git switch auto-tracks remote-only ones
+			branch=$({ git for-each-ref --sort=-committerdate --format='%(refname:lstrip=2)' refs/heads
+				git for-each-ref --sort=-committerdate --format='%(refname:lstrip=3)' refs/remotes; } |
+				awk '$0 != "HEAD" && !s[$0]++' | fzf --height=~50% --reverse --prompt=' checkout › ')
+			[[ -n $branch ]] && out=$(git switch "$branch" 2>&1)
+			;;
+		M) # main, or master in repos that use it
+			git rev-parse -q --verify refs/heads/main >/dev/null || git rev-parse -q --verify refs/remotes/origin/main >/dev/null &&
+				branch=main || branch=master
+			out=$(git switch "$branch" 2>&1)
+			;;
 		m) _git_live eval g-push ;; # g-push is an alias: eval expands it at run time
+		g) # origin as a web URL: git@host:o/r.git and ssh://git@host/o/r.git both become https://host/o/r
+			url=$(git remote get-url origin 2>/dev/null | sed -E 's#^(ssh://)?git@([^:/]+)[:/]#https://\2/#; s#\.git$##')
+			if [[ -n $url ]]; then setsid -f xdg-open "$url" >/dev/null 2>&1; out=" opened $url"; else out=" no origin remote"; fi
+			;;
 		$'\e') _esc_rest && return 0 ;;
 		esac
 	done
@@ -574,7 +814,7 @@ cmd_start() {
 case $CMD in
 start | log | debug | -h | --help) ;;
 _sidebar | _home) exec 2>>"$LOG" ;;
-_switch | _pick | _cupr | _palette | _git) log "popup" ;; # popups draw on stderr: leave it on the terminal
+_switch | _pick | _cupr | _palette | _git | _dev) log "popup" ;; # popups draw on stderr: leave it on the terminal
 new | here | close | rename | next | prev | attention | hook | _*)
 	exec 2>>"$LOG"
 	[[ $CMD == hook ]] || log "${*:2}"
@@ -608,9 +848,12 @@ _pick) cmd_pick ;;
 _palette) cmd_palette ;;
 _git) run_ui _git_ui ;;
 _cupr) cmd_cupr ;;
+_dev) cmd_dev ;;
+_devrun) cmd_devrun "$2" "$3" "$4" ;;
 _died) cmd_died "$2" ;;
 _visit) cmd_visit ;;
 _layout) cmd_layout ;;
+_render) render ;;
 _sidebar) cmd_sidebar ;;
 _home) cmd_home ;;
 -h | --help) sed -n '2,5p' "$0" ;;

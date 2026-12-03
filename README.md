@@ -24,10 +24,12 @@ ct ~/code/x   # start or attach, and open a new thread in ~/code/x
 | Ctrl+Q | Detach |
 | Ctrl+U | `cupr <branch>` in the current project (branch name from a prompt) |
 | Ctrl+Y | Shell popup in the current project (Esc closes it) |
-| Ctrl+G | Git screen in the current project: status, `s` refresh, `a` stage file, `A` stage all, `c` commit, `b` cubranch, `p` cupr, `m` g-push, Esc closes |
+| Ctrl+G | Git screen in the current project: status, `s` refresh, `a` stage file, `A` stage all, `c` commit, `o` checkout branch, `M` switch to main, `b` cubranch, `p` cupr, `m` g-push, `g` open on GitHub, Esc closes |
+| Alt+S | Dev servers for the current project. If none are running: Angular (`bun run start` where `angular.json` is), ASP.NET (`dotnet run` where the web `.csproj` is) and Rider on the `.sln`. Then shows their output, split top/bottom: `n` cycles split → Angular only → .NET only, `r` restarts what's shown, `x` stops both, Esc closes. Starting one project's servers stops any other project's. To debug the backend, use Rider's Attach to Process |
 | Ctrl+F | Command palette: any action above, plus `efupdate` and `efmigrate <name>` in the current project |
 
 Sidebar icons: spinner working · `●` needs input · `✓` done, not yet seen · `·` idle · `×` Claude exited (Ctrl+W to close).
+Project headers show the dev servers, `ng` (Angular) and `net` (ASP.NET): `⠋` building · `✓` running · `✗` build error · `off` stopped or crashed (Alt+S to see why). They stop when the project's last thread closes.
 
 ## Settings (env vars)
 - `CT_ROOTS`: where Ctrl+T looks for directories (default `~/projects`).
