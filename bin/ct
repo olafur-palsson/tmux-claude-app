@@ -78,7 +78,7 @@ gitst() {
 }
 
 # Rewrite VIEW: projects by most recent interaction, threads by most recent interaction.
-# Lines: P<TAB>dir<TAB>ng state<TAB>net state<TAB>project<TAB>git (gitst)  |  T<TAB>window<TAB>status<TAB>last<TAB>name
+# Lines: P<TAB>dir<TAB>ng state<TAB>net state<TAB>project<TAB>git (gitst, - if none)<TAB>debugger (- if none)  |  T<TAB>window<TAB>status<TAB>last<TAB>name
 render() {
 	{
 		flock 9
@@ -102,7 +102,9 @@ render() {
 				name=$SVCST
 				svcst "$dir" net
 				gitst "$dir"
-				printf 'P\t%s\t%s\t%s\t%s\t%s\n' "$dir" "$name" "$SVCST" "${dir##*/}" "$GITST"
+				st=-
+				[[ -f $DEV/${dir//\//%}/net/dbg ]] && read -r st <"$DEV/${dir//\//%}/net/dbg"
+				printf 'P\t%s\t%s\t%s\t%s\t%s\t%s\n' "$dir" "$name" "$SVCST" "${dir##*/}" "${GITST:--}" "$st"
 				prev=$dir
 			fi
 			get win "$id" window
@@ -281,7 +283,8 @@ cmd_palette() {
 		'M-s|Dev servers: Angular + .NET + Rider|Alt+S' \
 		'!efupdate|EF: update database|efupdate' \
 		'!efmigrate ?|EF: add migration…|efmigrate <name>' \
-		'@_git_ui|Git|Ctrl+G'; do
+		'@_git_ui|Git|Ctrl+G' \
+		'M-d|Debugger: ndbg|Alt+D'; do
 		IFS='|' read -r key label hint <<<"$a"
 		printf '%s\t%s%-30s%s %s\n' "$key" "$FG" "$label" "$MUTED" "$hint"
 	done | fzf "${FZF[@]}" --ansi --delimiter=$'\t' --with-nth=2 --tiebreak=index) || return 0
@@ -475,22 +478,29 @@ badge() {
 }
 
 draw_sidebar() {
-	local out row=2 max=$((rows - 7)) w=$((cols - 9)) l k win s last n g gw line dev devc
+	local out row=2 max=$((rows - 7)) w=$((cols - 9)) l k win s last n g d gi i gw line dev devc
 	local -A GI=([M]=🌳 [B]=🔧 [U]=💩 [S]=📦)
 	printf -v NOW '%(%s)T' -1
 	out=$'\e[H'" ${ACC}✻${DF} ${B}${FG}claude${R}"$'\e[K\n\e[K'
 	for l in "${lines[@]}"; do
 		((row >= max)) && break
-		IFS=$'\t' read -r k win s last n g <<<"$l"
+		IFS=$'\t' read -r k win s last n g d <<<"$l"
 		if [[ $k == P ]]; then
 			((row > 2)) && out+=$'\n\e[K' && ((row++))
+			g=${g#-}
 			dev= devc= # dev server badges, right-aligned (s: Angular, last: .NET)
 			badge ng "$s"
 			badge net "$last"
+			gi=
+			for ((i = 0; i < ${#g}; i++)); do gi+=${GI[${g:i:1}]}; done
 			gw=$((${#g} ? ${#g} * 2 + 1 : 0)) # git icons are 2 cells wide each, plus a space
-			printf -v line ' %s%s%-*s%s%s' "${g:+${GI[${g:0:1}]}${GI[${g:1:1}]:-} }" "$B$MUTED" $((cols - 2 - gw - ${#dev})) "${n:0:cols-3-gw-${#dev}}" "$NB" "$devc"
+			printf -v line ' %s%s%-*s%s%s' "${gi:+$gi }" "$B$MUTED" $((cols - 2 - gw - ${#dev})) "${n:0:cols-3-gw-${#dev}}" "$NB" "$devc"
 			out+=$'\n'"$line$R"$'\e[K'
 			((row++))
+			case $d in # ndbg's debugger, on its own line above the threads
+			running) out+=$'\n'"  "$'\e[38;5;114m'"▸ ${MUTED}debugger running$R"$'\e[K' && ((row++)) ;;
+			paused) out+=$'\n'"  "$'\e[38;5;214m'"● ${FG}debugger paused$R"$'\e[K' && ((row++)) ;;
+			esac
 			continue
 		fi
 		icon "$s" "$tick"
@@ -538,12 +548,63 @@ cmd_cupr() {
 	run_shell "cupr $(printf %q "$branch")"
 }
 
+# ndbg's own tmux server (see ndbg.tmux.conf). One session, `ndbg`: like the dev servers it serves,
+# there is only ever one (ndbg debugs whichever project's .NET dev server is running).
+nd() { TMUX='' tmux -L claude-ndbg -f "$CT_HOME/ndbg.tmux.conf" "$@"; }
+
+# Alt+D popup: the user's `ndbg` (Neovim with a debugger attached to the running .NET app), full screen.
+# Neovim runs in ndbg's own tmux server: Alt+D inside hides the popup and leaves it running (to restart
+# .NET, say), the next Alt+D brings it back. Quitting Neovim ends it, so does stopping the dev servers.
+# Before a first start, waits while the .NET dev server is still starting (Esc cancels).
+cmd_ndbg() {
+	local dir tick=0 k
+	if ! nd has-session -t =ndbg 2>/dev/null; then
+		dir=$(compgen -G "$DEV/*/net" | head -1) dir=${dir%/net} dir=${dir##*/} dir=${dir//%//}
+		printf '\e[?25l'
+		while svcst "$dir" net && [[ $SVCST == building ]]; do
+			printf '\r %s%s%s waiting for .NET process%s · Esc cancel%s\e[K' "$ACC" "${SPIN[tick++ % 10]}" "$FG" "$MUTED" "$R"
+			read -rsn1 -t 0.15 k && [[ $k == $'\e' ]] && _esc_rest && return 0
+		done
+		printf '\r\e[K\e[?25h'
+		if [[ $SVCST == @(error|exited) ]]; then
+			read -rsn1 -p " .NET dev server $([[ $SVCST == error ]] && echo 'failed to build' || echo stopped) (Alt+S to see why) · any key"
+			return 0
+		fi
+		log "ndbg start for ${dir:-no dev server}"
+	fi
+	nd new-session -A -s ndbg -c "${dir:-$PWD}" "$CT_HOME/bin/ct" _ndbgrun
+}
+
+# ndbg's Neovim (nvim-dap listeners) reports the debugger: ct _dbg DIR paused [REASON] | running | off.
+# Kept next to the .NET server's state (so a restart clears it) for the sidebar; pausing while ndbg is
+# hidden sends a desktop notification.
+cmd_dbg() {
+	local f=$DEV/${1//\//%}/net old=
+	[[ -d $f ]] || return 0
+	f+=/dbg
+	[[ -f $f ]] && read -r old <"$f"
+	[[ $2 == "$old" || ($2 == off && -z $old) ]] && return 0
+	if [[ $2 == off ]]; then rm -f "$f"; else echo "$2" >"$f"; fi
+	log "debugger $1: ${old:-off} -> $2${3:+ ($3)}"
+	if [[ $2 == paused && -z $(nd list-clients 2>/dev/null) ]] && command -v notify-send >/dev/null; then
+		notify-send -a claude-tmux "${1##*/} · debugger" "Paused${3:+ on $3}"
+	fi
+	render
+}
+
+# Inside ndbg's session: run ndbg in an interactive bash (so a shell function works); keep a failure on screen.
+cmd_ndbgrun() {
+	_ZO_DOCTOR=0 bash -ic ndbg && return 0
+	read -rsn1 -p " ndbg failed (exit $?) · any key"
+}
+
 # Alt+S popup: the current project's dev servers, Angular (ng) and ASP.NET (net). If neither is
 # there, starts both and opens the .sln in Rider (attach its debugger to the running app).
-# Then shows their output, split by default: n cycles split -> Angular -> .NET, r restarts what's
+# Then shows their output, split at first, then as last left: n cycles split -> Angular -> .NET, r restarts what's
 # shown, x stops both, Esc closes. Redraws when a log or status changes.
 cmd_dev() {
 	local id dir p sln k mode=split prev= cur rows cols tick=0 resized=1
+	[[ -f $STATE/devmode ]] && read -r mode <"$STATE/devmode" # the view last picked with n
 	IFS=$'\t' read -r _ id < <(current)
 	[[ -n $id ]] && get dir "$id" dir
 	[[ -n ${dir:-} ]] || return 0
@@ -566,7 +627,7 @@ cmd_dev() {
 		((tick++))
 		read -rsn1 -t 0.2 k || continue
 		case $k in
-		n) case $mode in split) mode=ng ;; ng) mode=net ;; *) mode=split ;; esac ;;
+		n) case $mode in split) mode=ng ;; ng) mode=net ;; *) mode=split ;; esac; echo "$mode" >"$STATE/devmode" ;;
 		r) if [[ $mode == split ]]; then dev_start "$dir" ng; dev_start "$dir" net; else dev_start "$dir" "$mode"; fi ;;
 		x) dev_kill "$p"; render; break ;;
 		$'\e') _esc_rest && break ;;
@@ -598,7 +659,7 @@ dev_draw() {
 }
 
 # dev_start DIR KIND: (re)start the project's Angular (ng: `bun run start` where angular.json is)
-# or ASP.NET (net: `dotnet run` where the web .csproj is). Stops every other project's servers first.
+# or ASP.NET (net: `dotnet watch`, hot reload, where the web .csproj is). Stops every other project's servers first.
 dev_start() {
 	local dir=$1 kind=$2 p=$DEV/${1//\//%} o target
 	local prune=(\( -name node_modules -o -name '.?*' -o -name bin -o -name obj \) -prune -o)
@@ -621,10 +682,17 @@ dev_start() {
 
 # dev_kill PATH: stop the server(s) under PATH (a project's dev dir, or one server's) and forget them
 dev_kill() {
-	local f pid
+	local f pid pids=() i
 	for f in "$1"/pid "$1"/*/pid; do
-		[[ -f $f ]] && read -r pid <"$f" && kill -- -"$pid" 2>/dev/null && log "dev stop ${f%/pid}"
+		[[ -f $f ]] && read -r pid <"$f" && kill -- -"$pid" 2>/dev/null && pids+=("$pid") && log "dev stop ${f%/pid}"
 	done
+	# ASP.NET shuts down gracefully on SIGTERM and can hang there, holding its port: 3s, then SIGKILL
+	for ((i = 0; i < 30 && ${#pids[@]}; i++)); do
+		pgrep -g "$(IFS=,; echo "${pids[*]}")" >/dev/null || { pids=(); break; }
+		sleep 0.1
+	done
+	for pid in "${pids[@]}"; do kill -9 -- -"$pid" 2>/dev/null && log "dev kill -9 ${1##*/} group $pid"; done
+	[[ -d $1 && ${1%/*} == "$DEV" ]] && nd kill-session -t =ndbg 2>/dev/null # a whole project's: ndbg debugs it
 	rm -rf "$1"
 }
 
@@ -638,12 +706,16 @@ cmd_devrun() {
 		rm -rf .angular
 		cmd=(env FORCE_COLOR=1 bun run start)
 	else
-		cmd=(env DOTNET_SYSTEM_CONSOLE_ALLOW_ANSI_COLOR_REDIRECTION=1 dotnet run)
+		# Hot reload on save; edits it can't hot reload restart the app (--non-interactive: no prompt).
+		# The browser is ours to open (below), once, not on every restart.
+		cmd=(env DOTNET_SYSTEM_CONSOLE_ALLOW_ANSI_COLOR_REDIRECTION=1 DOTNET_WATCH_RESTART_ON_RUDE_EDIT=1
+			DOTNET_WATCH_SUPPRESS_LAUNCH_BROWSER=1 dotnet watch --non-interactive)
 		# Apps may log nothing (ClearProviders), so "running" = a process of ours listens on a port.
 		# Then open it in Firefox: the first of the app's ASPNETCORE_URLS (from launchSettings), else that port.
 		{
-			local l pid url
-			until l=$(ss -ltnpH 2>/dev/null | grep -m1 -E "pid=($(pgrep -d'|' -g $$)),"); do
+			local l pid url w
+			# ours = our process group, minus dotnet watch itself (it listens too, for browser refresh)
+			until w=$(pgrep -f 'dotnet-watch\.dll'); l=$(ss -ltnpH 2>/dev/null | grep -m1 -E "pid=($(pgrep -g $$ | grep -vxF "${w:--}" | paste -sd'|')),"); do
 				kill -0 $$ 2>/dev/null || exit
 				sleep 1
 			done
@@ -663,9 +735,12 @@ cmd_devrun() {
 		printf '%s\n' "$line" >&4
 		line=${line//$'\e['*([0-9;])m/} # drop colours before matching
 		case $line in
-		*'generation failed'* | *'[ERROR]'* | *'Failed to compile'* | *'The build failed'* | *': error '[A-Z][A-Z]*) st=error ;;
-		*'generation complete'* | *'Compiled successfully'* | *'Compiled with warnings'* | *'Now listening on'*) st=ok ;;
-		*'Changes detected'* | *'Generating browser application bundles'*) st=building ;;
+		*'generation failed'* | *'[ERROR]'* | *'Failed to compile'* | *'The build failed'* | *': error '[A-Z][A-Z]* | \
+			*'dotnet watch'*'Waiting for a file to change'*) st=error ;;
+		*'generation complete'* | *'Compiled successfully'* | *'Compiled with warnings'* | *'Now listening on'* | \
+			*'dotnet watch'*'Hot reload'*'succeeded'* | *'dotnet watch'*'Started'*) st=ok ;;
+		*'Changes detected'* | *'Generating browser application bundles'* | *'dotnet watch'*'File changed'* | \
+			*'dotnet watch'*'Building'* | *'dotnet watch'*'Restart'*) st=building ;;
 		*) continue ;;
 		esac
 		[[ $st == "$old" ]] && continue
@@ -814,7 +889,7 @@ cmd_start() {
 case $CMD in
 start | log | debug | -h | --help) ;;
 _sidebar | _home) exec 2>>"$LOG" ;;
-_switch | _pick | _cupr | _palette | _git | _dev) log "popup" ;; # popups draw on stderr: leave it on the terminal
+_switch | _pick | _cupr | _palette | _git | _dev | _ndbg | _ndbgrun) log "popup" ;; # popups draw on stderr: leave it on the terminal
 new | here | close | rename | next | prev | attention | hook | _*)
 	exec 2>>"$LOG"
 	[[ $CMD == hook ]] || log "${*:2}"
@@ -848,6 +923,9 @@ _pick) cmd_pick ;;
 _palette) cmd_palette ;;
 _git) run_ui _git_ui ;;
 _cupr) cmd_cupr ;;
+_ndbg) cmd_ndbg ;;
+_ndbgrun) cmd_ndbgrun ;;
+_dbg) cmd_dbg "$2" "$3" "${4:-}" ;;
 _dev) cmd_dev ;;
 _devrun) cmd_devrun "$2" "$3" "$4" ;;
 _died) cmd_died "$2" ;;
